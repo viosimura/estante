@@ -20,6 +20,9 @@ input{width:100%;margin:6px 0}
 #grade{display:grid;grid-template-columns:repeat(auto-fill,minmax(105px,1fr));gap:12px;margin-top:8px}
 #grade a{color:inherit;text-decoration:none;font-size:13px}
 #grade img,.semcapa{width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:8px;background:#1b1e26;display:block}
+#grade a{position:relative}
+.tag{position:absolute;top:6px;left:6px;background:#000c;color:#fff;border-radius:6px;padding:2px 7px;font-size:11px;font-weight:700;text-transform:uppercase}
+.tag.novel{background:#7c3aed}.tag.manga{background:#0369a1}.tag.manhwa{background:#b91c1c}.tag.manhua{background:#a16207}
 small{color:#9aa1ae;display:block}
 code{word-break:break-all}
 [hidden]{display:none!important}
@@ -55,7 +58,17 @@ const ABAS = [
 ];
 const $ = id => document.getElementById(id);
 const aviso = t => $('aviso').textContent = t;
-let itens = [], pedidoAtual = 0;
+let itens = [], pedidoAtual = 0, parou = null;
+
+// A documentação não deixa claro o nome do campo do último capítulo.
+function capitulo(o) {
+  for (const nome of ['chapterNumber', 'lastChapterNumber', 'lastReadChapter', 'lastChapter', 'chapter']) {
+    let v = o[nome];
+    if (v && typeof v === 'object') v = v.number ?? v.chapterNumber ?? v.numero;
+    if (v != null && v !== '') return v;
+  }
+  return null;
+}
 
 const b64 = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes)))
   .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -117,6 +130,33 @@ async function api(caminho) {
 const lista = j => Array.isArray(j) ? j :
   (j && (j.items || j.data || j.results || Object.values(j).find(Array.isArray))) || null;
 
+async function buscarTudo(caminho, pedido) {
+  const todos = [], vistos = new Set();
+  for (let pagina = 1; pagina <= 20; pagina++) {
+    const junta = caminho.includes('?') ? '&' : '?';
+    const parte = lista(await api(caminho + junta + 'page=' + pagina + '&limit=50'));
+    if (pedido !== pedidoAtual) return null;
+    if (!parte) throw new Error('A resposta veio num formato inesperado.');
+    const novos = parte.filter(o => !vistos.has(o.mangaId));
+    novos.forEach(o => { vistos.add(o.mangaId); todos.push(o); });
+    if (parte.length < 50 || !novos.length) break;
+  }
+  return todos;
+}
+
+// Cruza as outras abas com o histórico para saber onde você parou.
+async function completarCapitulos(pedido) {
+  try {
+    if (!parou) {
+      const hist = await buscarTudo('/me/history', pedido);
+      if (!hist) return;
+      parou = new Map(hist.map(o => [o.mangaId, capitulo(o)]));
+      if (location.search === '?diag' && hist[0]) aviso('Campos do histórico: ' + Object.keys(hist[0]).join(', '));
+    }
+    desenhar();
+  } catch { /* a estante continua funcionando sem o capítulo */ }
+}
+
 async function carregar(caminho, botao) {
   const pedido = ++pedidoAtual;
   document.querySelectorAll('#abas button').forEach(b => b.setAttribute('aria-pressed', b === botao));
@@ -124,19 +164,12 @@ async function carregar(caminho, botao) {
   desenhar();
   aviso('Carregando…');
   try {
-    const todos = [], vistos = new Set();
-    for (let pagina = 1; pagina <= 20; pagina++) {
-      const junta = caminho.includes('?') ? '&' : '?';
-      const parte = lista(await api(caminho + junta + 'page=' + pagina + '&limit=50'));
-      if (pedido !== pedidoAtual) return;
-      if (!parte) throw new Error('A resposta veio num formato inesperado.');
-      const novos = parte.filter(o => !vistos.has(o.mangaId));
-      novos.forEach(o => { vistos.add(o.mangaId); todos.push(o); });
-      if (parte.length < 50 || !novos.length) break;
-    }
+    const todos = await buscarTudo(caminho, pedido);
+    if (!todos) return;
     itens = todos;
     aviso(todos.length ? '' : 'Nada por aqui ainda.');
     desenhar();
+    await completarCapitulos(pedido);
   } catch (e) {
     if (pedido === pedidoAtual) aviso(e.message);
   }
@@ -154,8 +187,16 @@ function desenhar() {
       if (capa) { img.src = o.coverImage; img.alt = ''; img.loading = 'lazy'; }
       else img.className = 'semcapa';
       const cap = document.createElement('small');
-      if (o.chapterNumber != null) cap.textContent = 'Parou no cap. ' + o.chapterNumber;
+      const n = capitulo(o) ?? parou?.get(o.mangaId);
+      if (n != null) cap.textContent = 'Parou no cap. ' + n;
       a.append(img, o.title || 'Sem título', cap);
+      const tipo = String(o.type || '').toLowerCase();
+      if (tipo) {
+        const tag = document.createElement('span');
+        tag.className = 'tag ' + tipo.replace(/[^a-z]/g, '');
+        tag.textContent = tipo === 'manga' ? 'mangá' : tipo;
+        a.append(tag);
+      }
       return a;
     }));
 }
@@ -173,7 +214,7 @@ $('busca').oninput = desenhar;
 $('sair').onclick = async () => {
   const token = localStorage.getItem('token');
   localStorage.removeItem('token');
-  itens = []; pedidoAtual++; aviso(''); mostrar();
+  itens = []; parou = null; pedidoAtual++; aviso(''); mostrar();
   try { await fetch(BASE + '/oauth/revoke', { method: 'POST', body: new URLSearchParams({ token }) }); }
   catch { aviso('Saiu deste aparelho. Desconecte também em "Apps conectados" na Nexus.'); }
 };
