@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https:; connect-src https://nexustoons.com">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#111318">
+<title>Minha Estante</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#111318;color:#eceef2;font:16px system-ui,sans-serif;padding:16px}
+h1{font-size:22px;margin:0 0 12px}
+button,input,.btn{font:inherit;border-radius:10px;border:1px solid #353a45;background:#1b1e26;color:inherit;padding:10px 14px}
+input{width:100%;margin:6px 0}
+.primary{background:#d93a3a;border-color:#d93a3a}
+#abas{display:flex;gap:8px;overflow-x:auto;margin-bottom:8px}
+#abas button{white-space:nowrap}
+#abas [aria-pressed=true]{background:#d93a3a;border-color:#d93a3a}
+#grade{display:grid;grid-template-columns:repeat(auto-fill,minmax(105px,1fr));gap:12px;margin-top:8px}
+#grade a{color:inherit;text-decoration:none;font-size:13px}
+#grade img,.semcapa{width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:8px;background:#1b1e26;display:block}
+small{color:#9aa1ae;display:block}
+code{word-break:break-all}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h1>Minha Estante</h1>
+<p id="aviso" role="status"></p>
+
+<section id="entrar" hidden>
+  <p>Cadastre este endereço como <b>redirect URI</b> do seu app na Nexus:</p>
+  <p><code id="uri"></code></p>
+  <input id="cid" placeholder="client_id do seu app" autocapitalize="off" autocorrect="off">
+  <button class="primary" id="login">Entrar com a Nexus</button>
+</section>
+
+<section id="estante" hidden>
+  <div id="abas"></div>
+  <input id="busca" type="search" placeholder="Buscar na estante">
+  <div id="grade"></div>
+  <p><button id="sair">Sair</button></p>
+</section>
+
+<script>
+const BASE = 'https://nexustoons.com';
+const REDIRECT = location.origin + location.pathname;
+const ABAS = [
+  ['Lendo', '/me/list?status=lendo'],
+  ['Favoritos', '/me/favorites'],
+  ['Histórico', '/me/history'],
+  ['Pretendo ler', '/me/list?status=pretendo_ler'],
+  ['Completos', '/me/completed']
+];
+const $ = id => document.getElementById(id);
+const aviso = t => $('aviso').textContent = t;
+let itens = [], pedidoAtual = 0;
+
+const b64 = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes)))
+  .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const aleatorio = () => b64(crypto.getRandomValues(new Uint8Array(32)));
+
+async function login() {
+  const cid = $('cid').value.trim();
+  if (!cid) return aviso('Informe o client_id.');
+  if (cid.startsWith('nx_sk_')) return aviso('Isso é o client_secret. Use só o client_id.');
+  const verifier = aleatorio(), state = aleatorio();
+  localStorage.setItem('cid', cid);
+  localStorage.setItem('verifier', verifier);
+  localStorage.setItem('state', state);
+  const challenge = b64(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+  location.href = BASE + '/static/oauth-consent.html?' + new URLSearchParams({
+    client_id: cid, redirect_uri: REDIRECT, response_type: 'code',
+    scope: 'profile list:read', state,
+    code_challenge: challenge, code_challenge_method: 'S256'
+  });
+}
+
+async function voltaDoLogin() {
+  const p = new URLSearchParams(location.search);
+  if (!p.has('code') && !p.has('error')) return;
+  history.replaceState(null, '', REDIRECT);
+  const state = localStorage.getItem('state'), verifier = localStorage.getItem('verifier');
+  localStorage.removeItem('state');
+  localStorage.removeItem('verifier');
+  if (!state || p.get('state') !== state) throw new Error('Retorno de login inválido. Tente de novo.');
+  if (p.has('error')) throw new Error('Autorização recusada.');
+  const r = await fetch(BASE + '/oauth/token', {
+    method: 'POST',
+    body: new URLSearchParams({
+      grant_type: 'authorization_code', code: p.get('code'),
+      client_id: localStorage.getItem('cid'), redirect_uri: REDIRECT,
+      code_verifier: verifier
+    })
+  });
+  const j = await r.json();
+  if (!r.ok || !j.access_token) throw new Error('Login falhou: ' + (j.error || r.status));
+  localStorage.setItem('token', j.access_token);
+}
+
+async function api(caminho) {
+  const r = await fetch(BASE + '/api/v1/conn' + caminho, {
+    headers: { Authorization: 'Bearer ' + localStorage.getItem('token') }
+  });
+  if (r.status === 401) {
+    localStorage.removeItem('token');
+    mostrar();
+    throw new Error('Sua conexão expirou. Entre de novo.');
+  }
+  if (r.status === 429) throw new Error('Muitos pedidos. Espere um minuto.');
+  if (!r.ok) throw new Error('Erro da Nexus: ' + r.status);
+  return r.json();
+}
+
+// A documentação mostra o item, mas não o envelope da lista.
+const lista = j => Array.isArray(j) ? j :
+  (j && (j.items || j.data || j.results || Object.values(j).find(Array.isArray))) || null;
+
+async function carregar(caminho, botao) {
+  const pedido = ++pedidoAtual;
+  document.querySelectorAll('#abas button').forEach(b => b.setAttribute('aria-pressed', b === botao));
+  itens = [];
+  desenhar();
+  aviso('Carregando…');
+  try {
+    const todos = [], vistos = new Set();
+    for (let pagina = 1; pagina <= 20; pagina++) {
+      const junta = caminho.includes('?') ? '&' : '?';
+      const parte = lista(await api(caminho + junta + 'page=' + pagina + '&limit=50'));
+      if (pedido !== pedidoAtual) return;
+      if (!parte) throw new Error('A resposta veio num formato inesperado.');
+      const novos = parte.filter(o => !vistos.has(o.mangaId));
+      novos.forEach(o => { vistos.add(o.mangaId); todos.push(o); });
+      if (parte.length < 50 || !novos.length) break;
+    }
+    itens = todos;
+    aviso(todos.length ? '' : 'Nada por aqui ainda.');
+    desenhar();
+  } catch (e) {
+    if (pedido === pedidoAtual) aviso(e.message);
+  }
+}
+
+function desenhar() {
+  const q = $('busca').value.toLowerCase();
+  $('grade').replaceChildren(...itens
+    .filter(o => [o.title, ...(o.alternativeTitles || [])].join(' ').toLowerCase().includes(q))
+    .map(o => {
+      const a = document.createElement('a');
+      a.href = BASE + '/' + encodeURIComponent(o.type) + '/' + encodeURIComponent(o.slug);
+      const capa = String(o.coverImage || '').startsWith('https://');
+      const img = document.createElement(capa ? 'img' : 'div');
+      if (capa) { img.src = o.coverImage; img.alt = ''; img.loading = 'lazy'; }
+      else img.className = 'semcapa';
+      const cap = document.createElement('small');
+      if (o.chapterNumber != null) cap.textContent = 'Parou no cap. ' + o.chapterNumber;
+      a.append(img, o.title || 'Sem título', cap);
+      return a;
+    }));
+}
+
+function mostrar() {
+  const logado = !!localStorage.getItem('token');
+  $('entrar').hidden = logado;
+  $('estante').hidden = !logado;
+}
+
+$('uri').textContent = REDIRECT;
+$('cid').value = localStorage.getItem('cid') || '';
+$('login').onclick = () => login().catch(e => aviso(e.message));
+$('busca').oninput = desenhar;
+$('sair').onclick = async () => {
+  const token = localStorage.getItem('token');
+  localStorage.removeItem('token');
+  itens = []; pedidoAtual++; aviso(''); mostrar();
+  try { await fetch(BASE + '/oauth/revoke', { method: 'POST', body: new URLSearchParams({ token }) }); }
+  catch { aviso('Saiu deste aparelho. Desconecte também em "Apps conectados" na Nexus.'); }
+};
+ABAS.forEach(([nome, caminho]) => {
+  const b = document.createElement('button');
+  b.textContent = nome;
+  b.onclick = () => carregar(caminho, b);
+  $('abas').append(b);
+});
+
+voltaDoLogin().catch(e => aviso(e.message)).then(() => {
+  mostrar();
+  if (localStorage.getItem('token')) $('abas').firstChild.click();
+});
+</script>
+</body>
+</html>
